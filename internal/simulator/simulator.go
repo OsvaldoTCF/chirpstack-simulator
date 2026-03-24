@@ -56,9 +56,18 @@ func Start(ctx context.Context, wg *sync.WaitGroup, c config.Config) error {
 			duration:             c.Duration,
 			gatewayMinCount:      c.Gateway.MinCount,
 			gatewayMaxCount:      c.Gateway.MaxCount,
+			configuredDevEUIs:    c.Device.DevEUIs,
+			configuredAppKey:     c.Device.AppKey,
 			deviceAppKeys:        make(map[lorawan.EUI64]lorawan.AES128Key),
 			eventTopicTemplate:   c.Gateway.EventTopicTemplate,
 			commandTopicTemplate: c.Gateway.CommandTopicTemplate,
+			
+			configuredGatewayIDs: c.Gateway.GatewayIDs,
+
+			basicStationServer:   config.C.ChirpStack.Gateway.Backend.BasicStation.Server,
+			basicStationCACert:   config.C.ChirpStack.Gateway.Backend.BasicStation.CACert,
+			basicStationTLSCert:  config.C.ChirpStack.Gateway.Backend.BasicStation.TLSCert,
+			basicStationTLSKey:   config.C.ChirpStack.Gateway.Backend.BasicStation.TLSKey,
 		}
 
 		go sim.start()
@@ -88,10 +97,18 @@ type simulation struct {
 	deviceProfileID      uuid.UUID
 	applicationID        string
 	gatewayIDs           []lorawan.EUI64
+	configuredDevEUIs    []string
+	configuredAppKey     string
 	deviceAppKeysMutex   sync.Mutex
 	deviceAppKeys        map[lorawan.EUI64]lorawan.AES128Key
 	eventTopicTemplate   string
 	commandTopicTemplate string
+	configuredGatewayIDs []string
+
+	basicStationServer   string
+	basicStationCACert   string
+	basicStationTLSCert  string
+	basicStationTLSKey   string
 }
 
 func (s *simulation) start() {
@@ -180,6 +197,12 @@ func (s *simulation) runSimulation() error {
 			simulator.WithMQTTClient(ns.Client()),
 			simulator.WithEventTopicTemplate(s.eventTopicTemplate),
 			simulator.WithCommandTopicTemplate(s.commandTopicTemplate),
+			simulator.WithBasicStation(
+				s.basicStationServer,
+				s.basicStationCACert,
+				s.basicStationTLSCert,
+				s.basicStationTLSKey,
+			),
 		)
 		if err != nil {
 			return errors.Wrap(err, "new gateway error")
@@ -273,8 +296,16 @@ func (s *simulation) setupGateways() error {
 
 	for i := 0; i < s.gatewayMaxCount; i++ {
 		var gatewayID lorawan.EUI64
-		if _, err := rand.Read(gatewayID[:]); err != nil {
-			return errors.Wrap(err, "read random bytes error")
+		if i < len(s.configuredGatewayIDs) {
+			if err := gatewayID.UnmarshalText([]byte(s.configuredGatewayIDs[i])); err != nil {
+				return errors.Wrap(err, "unmarshal gateway id error")
+			}
+			s.gatewayIDs = append(s.gatewayIDs, gatewayID)
+			continue
+		} else {
+			if _, err := rand.Read(gatewayID[:]); err != nil {
+				return errors.Wrap(err, "read random bytes error")
+			}
 		}
 
 		_, err := as.Gateway().Create(context.Background(), &api.CreateGatewayRequest{
@@ -300,6 +331,17 @@ func (s *simulation) tearDownGateways() error {
 	log.Info("simulator: tear-down gateways")
 
 	for _, gatewayID := range s.gatewayIDs {
+		isConfigured := false
+		for _, configured := range s.configuredGatewayIDs {
+			if gatewayID.String() == configured {
+				isConfigured = true
+				break
+			}
+		}
+		if isConfigured {
+			continue
+		}
+
 		_, err := as.Gateway().Delete(context.Background(), &api.DeleteGatewayRequest{
 			GatewayId: gatewayID.String(),
 		})
@@ -396,48 +438,66 @@ func (s *simulation) setupDevices() error {
 	for i := 0; i < s.deviceCount; i++ {
 		wg.Add(1)
 
-		go func() {
+		go func(i int) {
 			var devEUI lorawan.EUI64
 			var appKey lorawan.AES128Key
+			isConfigured := false
 
-			if _, err := rand.Read(devEUI[:]); err != nil {
-				log.Fatal(err)
-			}
-			if _, err := rand.Read(appKey[:]); err != nil {
-				log.Fatal(err)
-			}
-
-			_, err := as.Device().Create(context.Background(), &api.CreateDeviceRequest{
-				Device: &api.Device{
-					DevEui:          devEUI.String(),
-					Name:            devEUI.String(),
-					Description:     devEUI.String(),
-					ApplicationId:   s.applicationID,
-					DeviceProfileId: s.deviceProfileID.String(),
-				},
-			})
-			if err != nil {
-				log.Fatal("create device error, error: %s", err)
+			if i < len(s.configuredDevEUIs) {
+				if err := devEUI.UnmarshalText([]byte(s.configuredDevEUIs[i])); err != nil {
+					log.Fatalf("unmarshal dev eui error: %s", err)
+				}
+				isConfigured = true
+			} else {
+				if _, err := rand.Read(devEUI[:]); err != nil {
+					log.Fatal(err)
+				}
 			}
 
-			_, err = as.Device().CreateKeys(context.Background(), &api.CreateDeviceKeysRequest{
-				DeviceKeys: &api.DeviceKeys{
-					DevEui: devEUI.String(),
+			if s.configuredAppKey != "" {
+				if err := appKey.UnmarshalText([]byte(s.configuredAppKey)); err != nil {
+					log.Fatalf("unmarshal app key error: %s", err)
+				}
+			} else {
+				if _, err := rand.Read(appKey[:]); err != nil {
+					log.Fatal(err)
+				}
+			}
 
-					// yes, this is correct for LoRaWAN 1.0.x!
-					// see the API documentation
-					NwkKey: appKey.String(),
-				},
-			})
-			if err != nil {
-				log.Fatal("create device keys error, error: %s", err)
+			if !isConfigured {
+				_, err := as.Device().Create(context.Background(), &api.CreateDeviceRequest{
+					Device: &api.Device{
+						DevEui:          devEUI.String(),
+						Name:            devEUI.String(),
+						Description:     devEUI.String(),
+						ApplicationId:   s.applicationID,
+						DeviceProfileId: s.deviceProfileID.String(),
+					},
+				})
+				if err != nil {
+					// Use Printf formatting safely
+					log.Fatalf("create device error, error: %s", err)
+				}
+
+				_, err = as.Device().CreateKeys(context.Background(), &api.CreateDeviceKeysRequest{
+					DeviceKeys: &api.DeviceKeys{
+						DevEui: devEUI.String(),
+
+						// yes, this is correct for LoRaWAN 1.0.x!
+						// see the API documentation
+						NwkKey: appKey.String(),
+					},
+				})
+				if err != nil {
+					log.Fatalf("create device keys error, error: %s", err)
+				}
 			}
 
 			s.deviceAppKeysMutex.Lock()
 			s.deviceAppKeys[devEUI] = appKey
 			s.deviceAppKeysMutex.Unlock()
 			wg.Done()
-		}()
+		}(i)
 
 	}
 
@@ -450,6 +510,17 @@ func (s *simulation) tearDownDevices() error {
 	log.Info("simulator: tear-down devices")
 
 	for k := range s.deviceAppKeys {
+		isConfigured := false
+		for _, configured := range s.configuredDevEUIs {
+			if k.String() == configured {
+				isConfigured = true
+				break
+			}
+		}
+		if isConfigured {
+			continue
+		}
+
 		_, err := as.Device().Delete(context.Background(), &api.DeleteDeviceRequest{
 			DevEui: k.String(),
 		})
@@ -464,7 +535,13 @@ func (s *simulation) tearDownDevices() error {
 func (s *simulation) setupApplicationIntegration() error {
 	log.Info("simulator: setting up application integration")
 
-	token := as.MQTTClient().Subscribe(fmt.Sprintf("application/%s/device/+/event/up", s.applicationID), 0, func(client mqtt.Client, msg mqtt.Message) {
+	client := as.MQTTClient()
+	if client == nil || !client.IsConnected() {
+		log.Warning("simulator: application integration mqtt not connected, skipping subscribe")
+		return nil
+	}
+
+	token := client.Subscribe(fmt.Sprintf("application/%s/device/+/event/up", s.applicationID), 0, func(client mqtt.Client, msg mqtt.Message) {
 		applicationUplinkCounter().Inc()
 	})
 	token.Wait()
@@ -478,7 +555,12 @@ func (s *simulation) setupApplicationIntegration() error {
 func (s *simulation) tearDownApplicationIntegration() error {
 	log.Info("simulator: tear-down application integration")
 
-	token := as.MQTTClient().Unsubscribe(fmt.Sprintf("application/%s/device/+/event/up", s.applicationID))
+	client := as.MQTTClient()
+	if client == nil || !client.IsConnected() {
+		return nil
+	}
+
+	token := client.Unsubscribe(fmt.Sprintf("application/%s/device/+/event/up", s.applicationID))
 	token.Wait()
 	if token.Error() != nil {
 		return errors.Wrap(token.Error(), "unsubscribe application integration error")

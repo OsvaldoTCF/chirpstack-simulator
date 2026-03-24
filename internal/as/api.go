@@ -77,7 +77,7 @@ func Setup(c config.Config) error {
 
 	mqttClient = mqtt.NewClient(opts)
 	if token := mqttClient.Connect(); token.Wait() && token.Error() != nil {
-		return errors.Wrap(token.Error(), "mqtt client connect error")
+		log.WithError(token.Error()).Error("as: mqtt client connect error")
 	}
 
 	return nil

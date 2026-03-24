@@ -1,0 +1,50 @@
+[general]
+log_level=5
+
+[chirpstack]
+  # Deixe vazio se não for usar o provisionamento automático
+  [chirpstack.api]
+  server="177.153.38.185:8080" # Engana o simulador
+  api_key="eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.eyJhdWQiOiJjaGlycHN0YWNrIiwiaXNzIjoiY2hpcnBzdGFjayIsInN1YiI6IjRkZDQ3ODU3LThlM2UtNDkyOS1iYmVjLTA3ZWQyOTkzYjkzNyIsInR5cCI6ImtleSJ9.DD3UBRFMnJQBLYXxuvLdb5oj1WRGrIhKFc3h231H61k" # Não será validado se os devices já existirem no rádio
+  insecure=true
+
+[chirpstack.gateway.backend.basic_station]
+  server="ws://177.153.38.185:3001"
+
+# Configuração da Simulação
+[[simulator]]
+# Pegue o Tenant ID na aba "Tenants" do seu ChirpStack (formato UUID)
+tenant_id="24144e72-f2b1-4d8c-8047-b106620c39b0"
+duration="60s" 
+activation_time="5s"
+
+  # Configuração dos Dispositivos (Sensores e Atuadores)
+  [simulator.device]
+  count=1
+  # Devem ser os mesmos EUIs que você cadastrou manualmente no painel
+  dev_eui=[
+    "c1a7be5140f83dde", # Sensor 01
+    "39b01560b9abd1eb" # Sensor 02
+  ]
+  # AppKey configurada no Device Profile / Device (OTAA)
+  app_key="00112233445566778899aabbccddeeff"
+  activation="abp"
+  
+  uplink_interval="1m"
+  f_port=10
+  payload="010203" # Payload padrão (pode ser HEX)
+  frequency=915200000 # Frequência AU915 (Canal 0)
+  bandwidth=125000
+  spreading_factor=7
+
+  # Quantos gateways o sinal vai "atingir" (no seu caso, o único cadastrado)
+  [simulator.gateway]
+  # Insira os IDs dos Gateways (formato Hexadecimal 16 chars) que você tem cadastrado no ChirpStack
+  gateway_ids=[
+    "70a0471c3decc924"
+  ]
+  min_count=1
+  max_count=1
+
+[prometheus]
+bind="0.0.0.0:9000"

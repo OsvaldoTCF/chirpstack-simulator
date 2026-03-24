@@ -35,6 +35,13 @@ type Config struct {
 					Username string `mapstructure:"username"`
 					Password string `mapstructure:"password"`
 				} `mapstructure:"mqtt"`
+				BasicStation struct {
+					Server   string `mapstructure:"server"`
+					TLSDir   string `mapstructure:"tls_dir"` // directory containing tc.uri, tc.trust, tc.key, tc.crt
+					CACert   string `mapstructure:"ca_cert"`
+					TLSCert  string `mapstructure:"tls_cert"`
+					TLSKey   string `mapstructure:"tls_key"`
+				} `mapstructure:"basic_station"`
 			} `mapstructure:"backend"`
 		} `mapstructure:"gateway"`
 	} `mapstructure:"chirpstack"`
@@ -45,6 +52,8 @@ type Config struct {
 		ActivationTime time.Duration `mapstructure:"activation_time"`
 
 		Device struct {
+			DevEUIs         []string      `mapstructure:"dev_eui"`
+			AppKey          string        `mapstructure:"app_key"`
 			Count           int           `mapstructure:"count"`
 			UplinkInterval  time.Duration `mapstructure:"uplink_interval"`
 			FPort           uint8         `mapstructure:"f_port"`
@@ -55,6 +64,7 @@ type Config struct {
 		} `mapstructure:"device"`
 
 		Gateway struct {
+			GatewayIDs           []string `mapstructure:"gateway_ids"`
 			MinCount             int    `mapstructure:"min_count"`
 			MaxCount             int    `mapstructure:"max_count"`
 			EventTopicTemplate   string `mapstructure:"event_topic_template"`

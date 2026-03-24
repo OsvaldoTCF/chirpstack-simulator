@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"io/ioutil"
 	"math/rand"
 	"sync"
 	"text/template"
 	"time"
 
+	"github.com/brocaar/chirpstack-simulator/internal/basicstation/structs"
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 	"github.com/golang/protobuf/proto"
 	"github.com/pkg/errors"
@@ -25,6 +27,7 @@ type GatewayOption func(*Gateway) error
 // Gateway defines a simulated LoRa gateway.
 type Gateway struct {
 	mqtt      mqtt.Client
+	bsClient  *BasicStationClient
 	gatewayID lorawan.EUI64
 
 	deviceMux sync.RWMutex
@@ -130,11 +133,12 @@ func WithGatewayID(gatewayID lorawan.EUI64) GatewayOption {
 
 // WithDownlinkTxNackRate sets the rate in which Tx NAck messages are sent.
 // Setting this to:
-//   0: always ACK
-//   1: NAck every message
-//   2: NAck every other message
-//   3: NAck every third message
-//   ...
+//
+//	0: always ACK
+//	1: NAck every message
+//	2: NAck every other message
+//	3: NAck every third message
+//	...
 func WithDownlinkTxNackRate(rate int) GatewayOption {
 	return func(g *Gateway) error {
 		g.downlinkTxNAckRate = rate
@@ -181,35 +185,80 @@ func WithCommandTopicTemplate(ct string) GatewayOption {
 // NewGateway creates a new gateway, using the given MQTT client for sending
 // and receiving.
 func NewGateway(opts ...GatewayOption) (*Gateway, error) {
-	gw := &Gateway{
+	g := &Gateway{
 		devices: make(map[lorawan.EUI64]chan gw.DownlinkFrame),
 	}
 
 	for _, o := range opts {
-		if err := o(gw); err != nil {
+		if err := o(g); err != nil {
 			return nil, err
 		}
 	}
 
-	downlinkTopic := gw.getCommandTopic("down")
+	downlinkTopic := g.getCommandTopic("down")
 
-	log.WithFields(log.Fields{
-		"gateway_id": gw.gatewayID,
-		"topic":      downlinkTopic,
-	}).Info("simulator: subscribing to gateway mqtt topic")
-	for {
-		if token := gw.mqtt.Subscribe(downlinkTopic, 0, gw.downlinkEventHandler); token.Wait() && token.Error() != nil {
-			log.WithError(token.Error()).WithFields(log.Fields{
-				"gateway_id": gw.gatewayID,
-				"topic":      downlinkTopic,
-			}).Error("simulator: subscribe to mqtt topic error")
-			time.Sleep(time.Second * 2)
-		} else {
-			break
+	if g.bsClient != nil {
+		log.WithFields(log.Fields{
+			"gateway_id": g.gatewayID,
+			"url":        g.bsClient.server,
+		}).Info("simulator: starting basics station client")
+		
+		g.bsClient.downlinkHandler = func(dn structs.DownlinkFrame) {
+			g.deviceMux.RLock()
+			defer g.deviceMux.RUnlock()
+
+			// Create a gw.DownlinkFrame from BasicStation dnmsg
+			b, err := hex.DecodeString(dn.PDU)
+			if err != nil {
+				log.WithError(err).Error("simulator: decode pdu error")
+				return
+			}
+
+			pl := gw.DownlinkFrame{
+				DownlinkId: dn.DIID,
+				Items: []*gw.DownlinkFrameItem{
+					{
+						PhyPayload: b,
+					},
+				},
+			}
+
+			gatewayDownlinkCounter().Inc()
+
+			for devEUI, downChan := range g.devices {
+				log.WithFields(log.Fields{
+					"dev_eui":    devEUI,
+					"gateway_id": g.gatewayID,
+				}).Debug("simulator: forwarding basic station downlink to device")
+				downChan <- pl
+			}
 		}
+
+		go g.bsClient.connectLoop()
+		return g, nil
 	}
 
-	return gw, nil
+	log.WithFields(log.Fields{
+		"gateway_id": g.gatewayID,
+		"topic":      downlinkTopic,
+	}).Info("simulator: subscribing to gateway mqtt topic")
+
+	if g.mqtt == nil || !g.mqtt.IsConnected() {
+		log.Warning("simulator: mqtt not connected, skipping gateway mqtt subscribe")
+	} else {
+		for {
+			if token := g.mqtt.Subscribe(downlinkTopic, 0, g.downlinkEventHandler); token.Wait() && token.Error() != nil {
+				log.WithError(token.Error()).WithFields(log.Fields{
+					"gateway_id": g.gatewayID,
+					"topic":      downlinkTopic,
+				}).Error("simulator: subscribe to mqtt topic error")
+				time.Sleep(time.Second * 2)
+			} else {
+				break
+			}
+		}
+	}
+	return g, nil
 }
 
 // SendUplinkFrame sends the given uplink frame.
@@ -227,6 +276,14 @@ func (g *Gateway) SendUplinkFrame(pl gw.UplinkFrame) error {
 		return errors.Wrap(err, "send uplink frame error")
 	}
 
+	if g.bsClient != nil {
+		if err := g.bsClient.SendUplinkFrame(pl); err != nil {
+			return errors.Wrap(err, "simulator: publish uplink frame basicstation error")
+		}
+		gatewayUplinkCounter().Inc()
+		return nil
+	}
+
 	uplinkTopic := g.getEventTopic("up")
 
 	log.WithFields(log.Fields{
@@ -234,8 +291,13 @@ func (g *Gateway) SendUplinkFrame(pl gw.UplinkFrame) error {
 		"topic":      uplinkTopic,
 	}).Debug("simulator: publish uplink frame")
 
+	if g.mqtt == nil || !g.mqtt.IsConnected() {
+		log.Debug("simulator: mqtt not connected, skipping publish")
+		gatewayUplinkCounter().Inc()
+		return nil
+	}
 	if token := g.mqtt.Publish(uplinkTopic, 0, false, b); token.Wait() && token.Error() != nil {
-		return errors.Wrap(err, "simulator: publish uplink frame error")
+		return errors.Wrap(token.Error(), "simulator: publish uplink frame error")
 	}
 
 	gatewayUplinkCounter().Inc()
@@ -250,6 +312,13 @@ func (g *Gateway) sendDownlinkTxAck(pl gw.DownlinkTxAck) error {
 		return errors.Wrap(err, "send tx ack error")
 	}
 
+	if g.bsClient != nil {
+		if err := g.bsClient.SendDownlinkTxAck(pl); err != nil {
+			log.WithError(err).Error("simulator: basicstation tx ack error")
+		}
+		return nil
+	}
+
 	ackTopic := g.getEventTopic("ack")
 
 	log.WithFields(log.Fields{
@@ -257,8 +326,12 @@ func (g *Gateway) sendDownlinkTxAck(pl gw.DownlinkTxAck) error {
 		"topic":      ackTopic,
 	}).Debug("simulator: publish downlink tx ack")
 
+	if g.mqtt == nil || !g.mqtt.IsConnected() {
+		log.Debug("simulator: mqtt not connected, skipping publish")
+		return nil
+	}
 	if token := g.mqtt.Publish(ackTopic, 0, false, b); token.Wait() && token.Error() != nil {
-		return errors.Wrap(err, "simulator: publish downlink tx ack error")
+		return errors.Wrap(token.Error(), "simulator: publish downlink tx ack error")
 	}
 
 	return nil

@@ -2,7 +2,6 @@ package ns
 
 import (
 	mqtt "github.com/eclipse/paho.mqtt.golang"
-	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/brocaar/chirpstack-simulator/internal/config"
@@ -27,7 +26,7 @@ func Setup(c config.Config) error {
 
 	mqttClient = mqtt.NewClient(opts)
 	if token := mqttClient.Connect(); token.Wait() && token.Error() != nil {
-		return errors.Wrap(token.Error(), "mqtt client connect error")
+		log.WithError(token.Error()).Error("ns: mqtt client connect error")
 	}
 
 	return nil
